@@ -1,0 +1,549 @@
+
+#include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
+#include <RTClib.h>
+#include <esp_timer.h>
+#include <math.h>
+
+// =====================================================
+// KONFIGURASI PIN ESP32-S3 CONTROLLER
+// =====================================================
+
+// Sensor
+#define SENSOR1_PIN 6
+#define SENSOR2_PIN 7
+
+// RTC DS3231
+#define RTC_SDA 4
+#define RTC_SCL 5
+
+// MicroSD
+#define SD_CS   10
+#define SD_MOSI 11
+#define SD_SCK  12
+#define SD_MISO 9
+
+// UART menuju HTIT-TRAKER TX
+#define UART_TX 16
+#define UART_RX 17
+#define UART_BAUD 115200
+
+// Push button
+#define BUTTON_PIN 15
+
+// =====================================================
+// KONFIGURASI SIMULASI
+// =====================================================
+
+#define SIMULATION_MODE true
+
+const uint32_t SAMPLE_INTERVAL_MS = 100;
+const uint32_t DEBOUNCE_MS = 30;
+
+// Sinyal simulasi
+const float SG1_AMPLITUDE = 1000.0;
+const float SG2_AMPLITUDE = 700.0;
+
+const float SG1_FREQUENCY = 0.5;
+const float SG2_FREQUENCY = 0.5;
+
+const float SG1_PHASE = 0.0;
+const float SG2_PHASE = 1.5707963;  // 90 derajat
+
+// =====================================================
+// OBJECT
+// =====================================================
+
+RTC_DS3231 rtc;
+HardwareSerial LoRaSerial(1);
+File dataFile;
+
+// =====================================================
+// STATUS SISTEM
+// =====================================================
+
+bool rtcReady = false;
+bool sdReady = false;
+bool measurementActive = false;
+
+bool buttonStableState = HIGH;
+bool buttonLastReading = HIGH;
+
+uint32_t buttonLastChangeMs = 0;
+
+uint32_t testID = 0;
+uint32_t sequenceNumber = 0;
+
+uint32_t lastFlushSequence = 0;
+
+uint64_t sessionStartUs = 0;
+uint64_t sessionStartEpochMs = 0;
+
+uint64_t nextSampleUs = 0;
+
+// Nama file CSV
+char fileName[48];
+
+// =====================================================
+// FUNGSI TIMESTAMP
+// =====================================================
+
+uint64_t getTimestampMs() {
+  uint64_t elapsedUs =
+      esp_timer_get_time() - sessionStartUs;
+
+  return sessionStartEpochMs + elapsedUs / 1000ULL;
+}
+
+// =====================================================
+// GENERATOR SINYAL SIMULASI
+// =====================================================
+
+float generateSG1(float elapsedSeconds) {
+  return SG1_AMPLITUDE *
+         sinf(2.0f * PI *
+              SG1_FREQUENCY *
+              elapsedSeconds + SG1_PHASE);
+}
+
+float generateSG2(float elapsedSeconds) {
+  return SG2_AMPLITUDE *
+         sinf(2.0f * PI *
+              SG2_FREQUENCY *
+              elapsedSeconds + SG2_PHASE);
+}
+
+// =====================================================
+// PEMBACAAN SENSOR
+// =====================================================
+
+void readSensors(float &sg1, float &sg2,
+                 float elapsedSeconds) {
+
+  if (SIMULATION_MODE) {
+
+    sg1 = generateSG1(elapsedSeconds);
+    sg2 = generateSG2(elapsedSeconds);
+
+  } else {
+
+    // Mode sensor fisik:
+    // Nilai masih berupa ADC raw 12-bit.
+    // Kalibrasi diperlukan sebelum menjadi satuan
+    // strain atau microstrain.
+
+    sg1 = analogRead(SENSOR1_PIN);
+    sg2 = analogRead(SENSOR2_PIN);
+  }
+}
+
+// =====================================================
+// KIRIM DATA UART
+// =====================================================
+
+void sendStartPacket() {
+
+  char packet[100];
+
+  snprintf(
+    packet,
+    sizeof(packet),
+    "S,%lu,%llu\n",
+    (unsigned long)testID,
+    (unsigned long long)getTimestampMs()
+  );
+
+  LoRaSerial.print(packet);
+
+  Serial.print("UART START: ");
+  Serial.print(packet);
+}
+
+void sendDataPacket(uint32_t sequence,
+                    uint64_t timestamp,
+                    float sg1,
+                    float sg2) {
+
+  char packet[150];
+
+  snprintf(
+    packet,
+    sizeof(packet),
+    "D,%lu,%lu,%llu,%.2f,%.2f\n",
+    (unsigned long)testID,
+    (unsigned long)sequence,
+    (unsigned long long)timestamp,
+    sg1,
+    sg2
+  );
+
+  LoRaSerial.print(packet);
+}
+
+void sendStopPacket() {
+
+  char packet[100];
+
+  snprintf(
+    packet,
+    sizeof(packet),
+    "E,%lu,%llu\n",
+    (unsigned long)testID,
+    (unsigned long long)getTimestampMs()
+  );
+
+  LoRaSerial.print(packet);
+
+  Serial.print("UART STOP: ");
+  Serial.print(packet);
+}
+
+// =====================================================
+// MICROSD
+// =====================================================
+
+void openCSVFile() {
+
+  if (!sdReady) {
+    Serial.println("MicroSD tidak tersedia.");
+    return;
+  }
+
+  snprintf(
+    fileName,
+    sizeof(fileName),
+    "/test_%lu_%lu.csv",
+    (unsigned long)testID,
+    (unsigned long)millis()
+  );
+
+  dataFile = SD.open(fileName, FILE_WRITE);
+
+  if (!dataFile) {
+    Serial.println("Gagal membuat file CSV.");
+    return;
+  }
+
+  dataFile.println(
+    "TestID,Sequence,Timestamp_ms,SG1,SG2"
+  );
+
+  dataFile.flush();
+
+  Serial.print("File CSV: ");
+  Serial.println(fileName);
+}
+
+void saveCSV(uint32_t sequence,
+             uint64_t timestamp,
+             float sg1,
+             float sg2) {
+
+  if (!sdReady || !dataFile) {
+    return;
+  }
+
+  dataFile.printf(
+    "%lu,%lu,%llu,%.2f,%.2f\n",
+    (unsigned long)testID,
+    (unsigned long)sequence,
+    (unsigned long long)timestamp,
+    sg1,
+    sg2
+  );
+
+  // Flush setiap 10 sampel agar tidak terlalu sering
+  // melakukan operasi tulis fisik.
+  if (sequence - lastFlushSequence >= 10) {
+    dataFile.flush();
+    lastFlushSequence = sequence;
+  }
+}
+
+void closeCSVFile() {
+
+  if (dataFile) {
+    dataFile.flush();
+    dataFile.close();
+
+    Serial.println("File CSV ditutup.");
+  }
+}
+
+// =====================================================
+// MULAI PENGUKURAN
+// =====================================================
+
+void startMeasurement() {
+
+  if (!rtcReady) {
+    Serial.println("RTC belum siap. Pengukuran dibatalkan.");
+    return;
+  }
+
+  DateTime now = rtc.now();
+
+  // Gunakan waktu RTC sebagai referensi awal.
+  sessionStartEpochMs =
+      (uint64_t)now.unixtime() * 1000ULL;
+
+  sessionStartUs = esp_timer_get_time();
+
+  testID = now.unixtime();
+  sequenceNumber = 0;
+  lastFlushSequence = 0;
+
+  measurementActive = true;
+
+  // Sampel pertama dijadwalkan langsung.
+  nextSampleUs = sessionStartUs;
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("      MEASUREMENT START");
+  Serial.println("================================");
+
+  Serial.print("Test ID: ");
+  Serial.println(testID);
+
+  Serial.print("Mode: ");
+  Serial.println(
+    SIMULATION_MODE ? "SIMULATION" : "REAL SENSOR"
+  );
+
+  openCSVFile();
+
+  sendStartPacket();
+}
+
+// =====================================================
+// BERHENTI PENGUKURAN
+// =====================================================
+
+void stopMeasurement() {
+
+  if (!measurementActive) {
+    return;
+  }
+
+  measurementActive = false;
+
+  sendStopPacket();
+
+  closeCSVFile();
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("       MEASUREMENT STOP");
+  Serial.println("================================");
+
+  Serial.print("Total sampel: ");
+  Serial.println(sequenceNumber);
+
+  Serial.println();
+}
+
+// =====================================================
+// PROSES SAMPLING
+// =====================================================
+
+void processSampling() {
+
+  if (!measurementActive) {
+    return;
+  }
+
+  uint64_t nowUs = esp_timer_get_time();
+
+  // Gunakan while agar tidak kehilangan jadwal sampel
+  // jika suatu iterasi loop terlambat.
+  while (nowUs >= nextSampleUs) {
+
+    uint64_t sampleUs = nextSampleUs;
+
+    float elapsedSeconds =
+        (sampleUs - sessionStartUs) / 1000000.0f;
+
+    float sg1, sg2;
+
+    readSensors(sg1, sg2, elapsedSeconds);
+
+    uint64_t timestamp =
+        sessionStartEpochMs +
+        (sampleUs - sessionStartUs) / 1000ULL;
+
+    sequenceNumber++;
+
+    // Simpan ke MicroSD
+    saveCSV(
+      sequenceNumber,
+      timestamp,
+      sg1,
+      sg2
+    );
+
+    // Kirim ke HTIT-TRAKER melalui UART
+    sendDataPacket(
+      sequenceNumber,
+      timestamp,
+      sg1,
+      sg2
+    );
+
+    // Serial Monitor
+    Serial.printf(
+      "SEQ: %lu | TIME: %llu | SG1: %.2f | SG2: %.2f\n",
+      (unsigned long)sequenceNumber,
+      (unsigned long long)timestamp,
+      sg1,
+      sg2
+    );
+
+    nextSampleUs +=
+        (uint64_t)SAMPLE_INTERVAL_MS * 1000ULL;
+
+    nowUs = esp_timer_get_time();
+  }
+}
+
+// =====================================================
+// DEBOUNCE PUSH BUTTON
+// =====================================================
+
+void processButton() {
+
+  bool reading = digitalRead(BUTTON_PIN);
+
+  if (reading != buttonLastReading) {
+    buttonLastChangeMs = millis();
+    buttonLastReading = reading;
+  }
+
+  if (millis() - buttonLastChangeMs >= DEBOUNCE_MS) {
+
+    if (reading != buttonStableState) {
+
+      buttonStableState = reading;
+
+      if (buttonStableState == LOW) {
+
+        if (!measurementActive) {
+          startMeasurement();
+        }
+
+      } else {
+
+        if (measurementActive) {
+          stopMeasurement();
+        }
+      }
+    }
+  }
+}
+
+// =====================================================
+// SETUP
+// =====================================================
+
+void setup() {
+
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println();
+  Serial.println("ESP32-S3 SENSOR CONTROLLER");
+
+  // Push button
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
+
+  buttonStableState = digitalRead(BUTTON_PIN);
+  buttonLastReading = buttonStableState;
+
+  // UART
+  LoRaSerial.begin(
+    UART_BAUD,
+    SERIAL_8N1,
+    UART_RX,
+    UART_TX
+  );
+
+  // ADC
+  analogReadResolution(12);
+
+  // RTC
+  Wire.begin(RTC_SDA, RTC_SCL);
+
+  rtcReady = rtc.begin();
+
+  if (rtcReady) {
+
+    Serial.println("RTC DS3231 terdeteksi.");
+
+    if (rtc.lostPower()) {
+      Serial.println(
+        "Peringatan: RTC kehilangan daya."
+      );
+
+      Serial.println(
+        "Mengatur waktu berdasarkan waktu kompilasi."
+      );
+
+      rtc.adjust(
+        DateTime(F(__DATE__), F(__TIME__))
+      );
+    }
+
+  } else {
+
+    Serial.println("ERROR: RTC tidak ditemukan.");
+  }
+
+  // MicroSD
+  SPI.begin(
+    SD_SCK,
+    SD_MISO,
+    SD_MOSI,
+    SD_CS
+  );
+
+  sdReady = SD.begin(
+    SD_CS,
+    SPI,
+    10000000
+  );
+
+  if (sdReady) {
+
+    Serial.println("MicroSD berhasil diinisialisasi.");
+
+  } else {
+
+    Serial.println(
+      "WARNING: MicroSD gagal diinisialisasi."
+    );
+
+    Serial.println(
+      "Pengiriman UART tetap dapat berjalan."
+    );
+  }
+
+  Serial.println("--------------------------------");
+  Serial.println("Sampling interval : 100 ms");
+  Serial.println("UART baud rate    : 115200");
+  Serial.println("Button            : GPIO15");
+  Serial.println("--------------------------------");
+
+  Serial.println("Tekan dan tahan tombol untuk memulai.");
+}
+
+// =====================================================
+// LOOP
+// =====================================================
+
+void loop() {
+
+  processButton();
+
+  processSampling();
+}

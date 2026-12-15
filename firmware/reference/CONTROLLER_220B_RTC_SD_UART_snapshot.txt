@@ -1,0 +1,666 @@
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <SD.h>
+#include <RTClib.h>
+#include <math.h>
+
+// =====================================================
+// 1. PIN CONFIGURATION
+// =====================================================
+
+// Strain Gauge ADC
+#define SG1_PIN 6
+#define SG2_PIN 7
+
+// RTC DS3231 I2C
+#define RTC_SDA 4
+#define RTC_SCL 5
+
+// MicroSD SPI
+#define SD_CS   10
+#define SD_MOSI 11
+#define SD_SCK  12
+#define SD_MISO 9
+
+// UART to HTIT-TX
+#define UART_TX 16
+#define UART_RX 17
+#define UART_BAUD 115200
+
+// =====================================================
+// 2. SYSTEM SETTINGS
+// =====================================================
+
+#define SIMULATION_MODE false
+
+#define SAMPLE_INTERVAL_MS 100
+#define SAMPLES_PER_PACKET 50
+
+#define SG1_AMPLITUDE 1000.0f
+#define SG2_AMPLITUDE 700.0f
+
+#define SG1_FREQUENCY 0.5f
+#define SG2_FREQUENCY 0.5f
+
+#define TEST_ID 1
+
+#define SD_FILENAME "/sensor_log.csv"
+
+// =====================================================
+// 3. OBJECTS
+// =====================================================
+
+HardwareSerial LinkSerial(1);
+
+RTC_DS3231 rtc;
+
+bool rtcReady = false;
+bool sdReady = false;
+
+// =====================================================
+// 4. PACKET STRUCTURE
+//    MUST MATCH HTIT-TX AND HTIT-RX
+// =====================================================
+
+struct __attribute__((packed)) SensorSample {
+  int16_t sg1;
+  int16_t sg2;
+};
+
+struct __attribute__((packed)) SensorPacket {
+  uint16_t magic;
+  uint8_t version;
+  uint8_t count;
+
+  uint32_t packetSequence;
+  uint32_t testID;
+  uint32_t timestampEpoch;
+
+  uint16_t sampleIntervalMs;
+
+  SensorSample samples[SAMPLES_PER_PACKET];
+
+  uint16_t crc;
+};
+
+SensorPacket packet;
+
+// =====================================================
+// 5. GLOBAL VARIABLES
+// =====================================================
+
+uint32_t packetSequence = 0;
+uint32_t sampleCounter = 0;
+
+int16_t maxSG1 = 0;
+int16_t maxSG2 = 0;
+
+int16_t minSG1 = 4095;
+int16_t minSG2 = 4095;
+
+uint8_t activeSG1 = 0;
+uint8_t activeSG2 = 0;
+
+// Ambang monitoring sementara, bukan ambang deteksi kereta
+#define SENSOR_THRESHOLD 100
+
+// =====================================================
+// 6. CRC16-CCITT
+// =====================================================
+
+uint16_t crc16(const uint8_t* data, size_t len) {
+
+  uint16_t crc = 0xFFFF;
+
+  for (size_t i = 0; i < len; i++) {
+
+    crc ^= ((uint16_t)data[i] << 8);
+
+    for (uint8_t j = 0; j < 8; j++) {
+
+      if (crc & 0x8000) {
+        crc = (crc << 1) ^ 0x1021;
+      } else {
+        crc <<= 1;
+      }
+    }
+  }
+
+  return crc;
+}
+
+// =====================================================
+// 7. SENSOR READING
+// =====================================================
+
+int16_t readSG1() {
+
+  if (SIMULATION_MODE) {
+
+    float t = sampleCounter *
+              SAMPLE_INTERVAL_MS / 1000.0f;
+
+    return (int16_t)(
+      2048.0f +
+      SG1_AMPLITUDE *
+      sinf(2.0f * PI * SG1_FREQUENCY * t)
+    );
+  }
+
+  return analogRead(SG1_PIN);
+}
+
+int16_t readSG2() {
+
+  if (SIMULATION_MODE) {
+
+    float t = sampleCounter *
+              SAMPLE_INTERVAL_MS / 1000.0f;
+
+    return (int16_t)(
+      2048.0f +
+      SG2_AMPLITUDE *
+      sinf(2.0f * PI * SG2_FREQUENCY * t)
+    );
+  }
+
+  return analogRead(SG2_PIN);
+}
+
+// =====================================================
+// 8. RTC INITIALIZATION
+// =====================================================
+
+void setupRTC() {
+
+  Serial.println();
+  Serial.println("=== RTC INITIALIZATION ===");
+
+  Wire.begin(RTC_SDA, RTC_SCL);
+
+  if (!rtc.begin()) {
+
+    Serial.println("[RTC] ERROR: DS3231 NOT DETECTED");
+
+    rtcReady = false;
+    return;
+  }
+
+  rtcReady = true;
+
+  Serial.println("[RTC] DS3231 DETECTED");
+
+  if (rtc.lostPower()) {
+
+    Serial.println("[RTC] WARNING: RTC LOST POWER");
+    Serial.println("[RTC] Setting time from compilation time");
+
+    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+
+    Serial.println("[RTC] TIME UPDATED");
+  }
+
+  DateTime now = rtc.now();
+
+  Serial.print("[RTC] Current time: ");
+
+  char timeBuffer[25];
+
+  snprintf(
+    timeBuffer,
+    sizeof(timeBuffer),
+    "%04d-%02d-%02d %02d:%02d:%02d",
+    now.year(),
+    now.month(),
+    now.day(),
+    now.hour(),
+    now.minute(),
+    now.second()
+  );
+
+  Serial.println(timeBuffer);
+}
+
+// =====================================================
+// 9. MICROSD INITIALIZATION
+// =====================================================
+
+void setupSD() {
+
+  Serial.println();
+  Serial.println("=== MICROSD INITIALIZATION ===");
+
+  SPI.begin(
+    SD_SCK,
+    SD_MISO,
+    SD_MOSI,
+    SD_CS
+  );
+
+  Serial.println("[SD] SPI INITIALIZED");
+
+  if (!SD.begin(SD_CS, SPI, 4000000)) {
+
+    Serial.println("[SD] ERROR: INITIALIZATION FAILED");
+
+    sdReady = false;
+    return;
+  }
+
+  sdReady = true;
+
+  Serial.println("[SD] INITIALIZATION SUCCESS");
+
+  uint8_t cardType = SD.cardType();
+
+  if (cardType == CARD_NONE) {
+
+    Serial.println("[SD] NO CARD DETECTED");
+
+    sdReady = false;
+    return;
+  }
+
+  Serial.print("[SD] Card type: ");
+
+  if (cardType == CARD_MMC) {
+    Serial.println("MMC");
+  }
+  else if (cardType == CARD_SD) {
+    Serial.println("SDSC");
+  }
+  else if (cardType == CARD_SDHC) {
+    Serial.println("SDHC/SDXC");
+  }
+  else {
+    Serial.println("UNKNOWN");
+  }
+
+  Serial.print("[SD] Capacity: ");
+  Serial.print(SD.cardSize() / (1024 * 1024));
+  Serial.println(" MB");
+
+  // Create CSV header if file does not exist
+  if (!SD.exists(SD_FILENAME)) {
+
+    File file = SD.open(SD_FILENAME, FILE_WRITE);
+
+    if (!file) {
+
+      Serial.println("[SD] ERROR: CANNOT CREATE CSV FILE");
+
+      sdReady = false;
+      return;
+    }
+
+    file.println(
+      "packet_sequence,test_id,packet_epoch,"
+      "sample_index,sample_offset_ms,sg1,sg2"
+    );
+
+    file.close();
+
+    Serial.println("[SD] CSV FILE CREATED");
+  }
+  else {
+
+    Serial.println("[SD] EXISTING CSV FILE FOUND");
+  }
+
+  Serial.println("[SD] READY");
+}
+
+// =====================================================
+// 10. SENSOR ACQUISITION
+// =====================================================
+
+void acquirePacket() {
+
+  packet.magic = 0xA55A;
+  packet.version = 2;
+  packet.count = SAMPLES_PER_PACKET;
+
+  packet.packetSequence = packetSequence++;
+  packet.testID = TEST_ID;
+
+  packet.sampleIntervalMs = SAMPLE_INTERVAL_MS;
+
+  maxSG1 = 0;
+  maxSG2 = 0;
+
+  minSG1 = 4095;
+  minSG2 = 4095;
+
+  activeSG1 = 0;
+  activeSG2 = 0;
+
+  Serial.println();
+  Serial.println("========================================");
+  Serial.print("ACQUIRING PACKET: ");
+  Serial.println(packet.packetSequence);
+  Serial.println("========================================");
+
+  uint32_t nextSampleTime = millis();
+
+  for (uint8_t i = 0; i < SAMPLES_PER_PACKET; i++) {
+
+    int16_t sg1 = readSG1();
+    int16_t sg2 = readSG2();
+
+    packet.samples[i].sg1 = sg1;
+    packet.samples[i].sg2 = sg2;
+
+    // Maximum
+    if (sg1 > maxSG1) maxSG1 = sg1;
+    if (sg2 > maxSG2) maxSG2 = sg2;
+
+    // Minimum
+    if (sg1 < minSG1) minSG1 = sg1;
+    if (sg2 < minSG2) minSG2 = sg2;
+
+    // Threshold counter
+    if (sg1 > SENSOR_THRESHOLD) activeSG1++;
+    if (sg2 > SENSOR_THRESHOLD) activeSG2++;
+
+    sampleCounter++;
+
+    nextSampleTime += SAMPLE_INTERVAL_MS;
+
+    while ((int32_t)(nextSampleTime - millis()) > 0) {
+      delay(1);
+    }
+  }
+
+  // RTC timestamp at packet completion
+  if (rtcReady) {
+
+    DateTime now = rtc.now();
+
+    packet.timestampEpoch = now.unixtime();
+  }
+  else {
+
+    packet.timestampEpoch = 0;
+  }
+
+  // Calculate CRC
+  packet.crc = crc16(
+    (uint8_t*)&packet,
+    sizeof(packet) - sizeof(packet.crc)
+  );
+
+  Serial.println("[ACQUISITION] COMPLETE");
+}
+
+// =====================================================
+// 11. SEND PACKET THROUGH UART
+// =====================================================
+
+void sendUART() {
+
+  Serial.println();
+  Serial.println("=== UART TRANSMISSION ===");
+
+  size_t bytesSent = LinkSerial.write(
+    (uint8_t*)&packet,
+    sizeof(packet)
+  );
+
+  LinkSerial.flush();
+
+  Serial.print("[UART] Bytes sent: ");
+  Serial.print(bytesSent);
+  Serial.print(" / ");
+  Serial.println(sizeof(packet));
+
+  if (bytesSent == sizeof(packet)) {
+
+    Serial.println("[UART] TRANSMISSION SUCCESS");
+  }
+  else {
+
+    Serial.println("[UART] TRANSMISSION ERROR");
+  }
+}
+
+// =====================================================
+// 12. WRITE DATA TO MICROSD
+// =====================================================
+
+void saveToSD() {
+
+  Serial.println();
+  Serial.println("=== MICROSD DATA LOGGING ===");
+
+  if (!sdReady) {
+
+    Serial.println("[SD] SKIPPED: CARD NOT READY");
+    return;
+  }
+
+  File file = SD.open(SD_FILENAME, FILE_APPEND);
+
+  if (!file) {
+
+    Serial.println("[SD] ERROR: FILE OPEN FAILED");
+    return;
+  }
+
+  uint16_t writtenRows = 0;
+
+  for (uint8_t i = 0; i < SAMPLES_PER_PACKET; i++) {
+
+    file.print(packet.packetSequence);
+    file.print(",");
+
+    file.print(packet.testID);
+    file.print(",");
+
+    file.print(packet.timestampEpoch);
+    file.print(",");
+
+    file.print(i);
+    file.print(",");
+
+    file.print((uint32_t)i * SAMPLE_INTERVAL_MS);
+    file.print(",");
+
+    file.print(packet.samples[i].sg1);
+    file.print(",");
+
+    file.println(packet.samples[i].sg2);
+
+    writtenRows++;
+  }
+
+  file.flush();
+  file.close();
+
+  Serial.println("[SD] WRITE COMPLETE");
+
+  Serial.print("[SD] Packet sequence: ");
+  Serial.println(packet.packetSequence);
+
+  Serial.print("[SD] Rows written: ");
+  Serial.println(writtenRows);
+
+  Serial.print("[SD] File: ");
+  Serial.println(SD_FILENAME);
+}
+
+// =====================================================
+// 13. SERIAL MONITOR REPORT
+// =====================================================
+
+void printReport() {
+
+  Serial.println();
+  Serial.println("========================================");
+  Serial.println("       SENSOR CONTROLLER REPORT");
+  Serial.println("========================================");
+
+  Serial.print("Packet sequence : ");
+  Serial.println(packet.packetSequence);
+
+  Serial.print("Test ID         : ");
+  Serial.println(packet.testID);
+
+  Serial.print("Sample count    : ");
+  Serial.println(packet.count);
+
+  Serial.print("Sampling period : ");
+  Serial.print(packet.sampleIntervalMs);
+  Serial.println(" ms");
+
+  Serial.print("Packet size     : ");
+  Serial.print(sizeof(packet));
+  Serial.println(" bytes");
+
+  Serial.print("RTC Epoch       : ");
+  Serial.println(packet.timestampEpoch);
+
+  Serial.println("----------------------------------------");
+  Serial.println("SENSOR STATISTICS");
+
+  Serial.print("SG1 Maximum     : ");
+  Serial.println(maxSG1);
+
+  Serial.print("SG1 Minimum     : ");
+  Serial.println(minSG1);
+
+  Serial.print("SG1 Active      : ");
+  Serial.println(activeSG1);
+
+  Serial.print("SG2 Maximum     : ");
+  Serial.println(maxSG2);
+
+  Serial.print("SG2 Minimum     : ");
+  Serial.println(minSG2);
+
+  Serial.print("SG2 Active      : ");
+  Serial.println(activeSG2);
+
+  Serial.println("----------------------------------------");
+  Serial.println("ALL SENSOR SAMPLES");
+
+  Serial.println("Index | SG1 | SG2");
+
+  for (uint8_t i = 0; i < SAMPLES_PER_PACKET; i++) {
+
+    Serial.print(i);
+    Serial.print(" | ");
+
+    Serial.print(packet.samples[i].sg1);
+    Serial.print(" | ");
+
+    Serial.println(packet.samples[i].sg2);
+  }
+
+  Serial.println("----------------------------------------");
+
+  Serial.print("CRC16: 0x");
+  Serial.println(packet.crc, HEX);
+
+  Serial.println("========================================");
+}
+
+// =====================================================
+// 14. SETUP
+// =====================================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  delay(1500);
+
+  Serial.println();
+  Serial.println("########################################");
+  Serial.println(" ESP32-S3 SENSOR CONTROLLER");
+  Serial.println(" STRAIN GAUGE + RTC + MICROSD + UART");
+  Serial.println("########################################");
+
+  Serial.print("Operating mode: ");
+
+  Serial.println(
+    SIMULATION_MODE ? "SIMULATION" : "REAL SENSOR"
+  );
+
+  Serial.println();
+  Serial.println("=== ADC INITIALIZATION ===");
+
+  analogReadResolution(12);
+
+  analogSetPinAttenuation(SG1_PIN, ADC_11db);
+  analogSetPinAttenuation(SG2_PIN, ADC_11db);
+
+  pinMode(SG1_PIN, INPUT);
+  pinMode(SG2_PIN, INPUT);
+
+  Serial.println("[ADC] SG1 GPIO6 READY");
+  Serial.println("[ADC] SG2 GPIO7 READY");
+
+  // RTC
+  setupRTC();
+
+  // MicroSD
+  setupSD();
+
+  // UART
+  Serial.println();
+  Serial.println("=== UART INITIALIZATION ===");
+
+  LinkSerial.begin(
+    UART_BAUD,
+    SERIAL_8N1,
+    UART_RX,
+    UART_TX
+  );
+
+  Serial.println("[UART] INITIALIZED");
+  Serial.println("[UART] TX GPIO16");
+  Serial.println("[UART] RX GPIO17");
+  Serial.println("[UART] BAUD 115200");
+
+  // Packet validation
+  Serial.println();
+  Serial.println("=== PACKET CONFIGURATION ===");
+
+  Serial.print("Packet size: ");
+  Serial.print(sizeof(SensorPacket));
+  Serial.println(" bytes");
+
+  if (sizeof(SensorPacket) != 220) {
+
+    Serial.println("[ERROR] PACKET SIZE MISMATCH");
+
+    while (true) delay(1000);
+  }
+
+  Serial.println("[SYSTEM] CONTROLLER READY");
+  Serial.println("########################################");
+}
+
+// =====================================================
+// 15. MAIN LOOP
+// =====================================================
+
+void loop() {
+
+  // Step 1: Acquire 50 samples
+  acquirePacket();
+
+  // Step 2: Send packet to HTIT-TX
+  sendUART();
+
+  // Step 3: Save all samples to MicroSD
+  saveToSD();
+
+  // Step 4: Display complete report
+  printReport();
+
+  Serial.println();
+  Serial.println("[SYSTEM] NEXT PACKET IN PROGRESS...");
+}

@@ -1,0 +1,8 @@
+.DS_Store
+Thumbs.db
+*.elf
+*.bin
+*.hex
+*.map
+.vscode/
+.idea/
